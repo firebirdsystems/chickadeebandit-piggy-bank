@@ -98,3 +98,91 @@ export function withPending(rows, pending, limit) {
   const waiting = [...(pending?.values() ?? [])].filter(tx => !known.has(tx.id)).reverse();
   return [...waiting, ...rows].slice(0, limit);
 }
+
+// ── Page logic ───────────────────────────────────────────────────────────────
+// What index.html adds up, reads from its forms and writes, with the page's
+// state passed in.
+
+/**
+ * One bank's balance: the retention rollup, plus the sum of the live
+ * transactions, plus what the page has drawn and not yet heard back about (the
+ * ledger cannot hold those yet). Either sum is missing for a bank with none.
+ */
+export function ledgerBalance(rollup, tail, pending) {
+  return Number(rollup ?? 0) + Number(tail ?? 0) + pendingTotal(pending);
+}
+
+/** Sets each bank's balance from the per-bank sums the hub answered. */
+export function setBalances(banks, tailRows, rollupRows, unsettled) {
+  const tails = new Map((tailRows ?? []).map(row => [row.bank_id, row.tail]));
+  const rollups = new Map((rollupRows ?? []).map(row => [row.bank_id, row.amount]));
+  for (const bank of banks) bank.balance = ledgerBalance(rollups.get(bank.id), tails.get(bank.id), unsettled[bank.id]);
+}
+
+/**
+ * What an amount box holds, in the bank's own unit: whole cents for dollars
+ * typed into a money bank, whole minutes for screen time. Null when it holds
+ * no amount above zero.
+ */
+export function enteredAmount(value, type) {
+  const raw = parseFloat(value);
+  if (!raw || raw <= 0) return null;
+  return type === "money" ? Math.round(raw * 100) : Math.round(raw);
+}
+
+/** The signed amount of a transaction: taking away is stored as a negative. */
+export function signedAmount(amount, isDeposit) {
+  return amount * (isDeposit ? 1 : -1);
+}
+
+export function insertBank({ id, memberId, type, now }) {
+  const name = type === "money" ? "Money" : "Screen Time";
+  return {
+    sql: `INSERT INTO app_piggy_bank__piggy_banks (id, member_id, name, type, balance, created_at) VALUES (?, ?, ?, ?, 0, ?)`,
+    params: [id, memberId, name, type, now],
+  };
+}
+
+export function insertTransaction(tx) {
+  return {
+    sql: `INSERT INTO app_piggy_bank__transactions (id, bank_id, member_id, actor_id, amount, note, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    params: [tx.id, tx.bank_id, tx.member_id, tx.actor_id, tx.amount, tx.note, tx.source, tx.created_at],
+  };
+}
+
+export function insertGoal({ id, memberId, bankType, title, target, now }) {
+  return {
+    sql: `INSERT INTO app_piggy_bank__savings_goals (id, member_id, bank_type, title, target, status, created_at)
+     VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+    params: [id, memberId, bankType, title, target, now],
+  };
+}
+
+/** The goals saved for in this bank: its member's, of its own kind. */
+export function goalsForBank(goals, bank) {
+  return goals.filter(g => g.member_id === bank.member_id && g.bank_type === bank.type);
+}
+
+/** How far a goal still is, or that it is reached. */
+export function goalRemainingText(goal, bank) {
+  const remaining = remainingForGoal(goal, bank);
+  return remaining === 0 ? "Ready!" : `${fmtAmount(remaining, bank.type).replace("+", "")} to go`;
+}
+
+/** Who the family overview shows: every child, then any adult who has a bank. */
+export function overviewMembers(members, banks) {
+  const kids = members.filter(m => !isAdultMember(m));
+  const adults = members.filter(m => isAdultMember(m) && banks.some(b => b.member_id === m.id));
+  return [...kids, ...adults];
+}
+
+/** Who a transaction is shown as coming from. */
+export function txActorName(tx, members) {
+  const actor = members.find(m => m.id === tx.actor_id);
+  return tx.source === "chores" ? "Chores" : tx.source === "automation" ? "Automation" : (actor?.name ?? "Admin");
+}
+
+/** The automations the hub should be running by itself that someone switched off. */
+export function switchedOffTitles(list) {
+  return (list ?? []).filter((a) => a.automatic && a.state === "off").map((a) => a.title);
+}

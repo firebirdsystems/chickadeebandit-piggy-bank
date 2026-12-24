@@ -173,7 +173,11 @@
 
 <script type="module">
 import { memberColor, initial, esc, isAdult, hubConfirm, automationStatus, glyph } from "/hub-sdk.js";
-import { fmtMoney, fmtTime, fmtBalance, fmtAmount, fmtDate, goalProgress, remainingForGoal, managesBanks, hasNoChildren, serialByKey, pendingTotal, withPending } from "./logic.js";
+import {
+  fmtMoney, fmtTime, fmtBalance, fmtAmount, fmtDate, goalProgress, managesBanks, hasNoChildren, serialByKey, withPending,
+  ledgerBalance, setBalances, enteredAmount, signedAmount, insertBank, insertTransaction, insertGoal,
+  goalsForBank, goalRemainingText, overviewMembers, txActorName, switchedOffTitles,
+} from "./logic.js";
 
 const CONTEXT    = window.__CONTEXT_URL ?? "";
 const DB         = window.__DB_URL      ?? "";
@@ -258,11 +262,9 @@ async function loadBanks() {
     reloads.delete(written);
   }
   banks = loaded ?? [];
-  const tails = new Map((tailRows ?? []).map(row => [row.bank_id, Number(row.tail ?? 0)]));
-  const rollups = new Map((rollupRows ?? []).map(r => [r.bank_id, Number(r.amount ?? 0)]));
   // Plus what this page has drawn and not yet heard back about (see
   // recordTransaction): the ledger cannot hold those yet.
-  for (const bank of banks) bank.balance = (rollups.get(bank.id) ?? 0) + (tails.get(bank.id) ?? 0) + pendingTotal(unsettled[bank.id]);
+  setBalances(banks, tailRows, rollupRows, unsettled);
   // A bank written to meanwhile has its balance read again in its own turn,
   // when no write of this page's is on its way to it.
   await Promise.all([...written]
@@ -320,10 +322,9 @@ function mc(id) { return memberColor(id, members); }
 // ─── Admin actions ────────────────────────────────────────────────────────
 async function createBank(memberId, type) {
   if (!MANAGES) return;
-  const name = type === "money" ? "Money" : "Screen Time";
-  const id   = crypto.randomUUID();
-  const now  = new Date().toISOString();
-  await db(`INSERT INTO app_piggy_bank__piggy_banks (id, member_id, name, type, balance, created_at) VALUES (?, ?, ?, ?, 0, ?)`, [id, memberId, name, type, now]);
+  const id  = crypto.randomUUID();
+  const { sql, params } = insertBank({ id, memberId, type, now: new Date().toISOString() });
+  await db(sql, params);
   await loadBanks();
   transactions[id] = [];
   render();
@@ -380,8 +381,8 @@ async function recordTransaction(bankId, amount, note, source = "manual") {
     writing.set(bankId, (writing.get(bankId) ?? 0) + 1);
     for (const written of reloads) written.add(bankId);
     try {
-      await db(`INSERT INTO app_piggy_bank__transactions (id, bank_id, member_id, actor_id, amount, note, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [id, bankId, memberId, ME.id, amount, note, source, now]);
+      const { sql, params } = insertTransaction(optimisticTx);
+      await db(sql, params);
     } catch (e) {
       // A failed request does not say the INSERT failed: the hub may have
       // committed it and the answer been lost on the way back. So the ledger is
@@ -433,18 +434,15 @@ async function loadBalanceForBank(bankId) {
     ]);
     // Looked up now, not before the reads: loadBanks replaces the bank objects.
     const bank = banks.find(b => b.id === bankId);
-    if (bank) bank.balance = Number(rollup.rows?.[0]?.amount ?? 0) + Number(tail.rows?.[0]?.tail ?? 0) + pendingTotal(unsettled[bankId]);
+    if (bank) bank.balance = ledgerBalance(rollup.rows?.[0]?.amount, tail.rows?.[0]?.tail, unsettled[bankId]);
     return true;
   } catch { return false; }
 }
 
 async function createGoal(memberId, bankType, title, target) {
   if (!MANAGES || !title || target <= 0) return;
-  await db(
-    `INSERT INTO app_piggy_bank__savings_goals (id, member_id, bank_type, title, target, status, created_at)
-     VALUES (?, ?, ?, ?, ?, 'active', ?)`,
-    [crypto.randomUUID(), memberId, bankType, title, target, new Date().toISOString()]
-  );
+  const { sql, params } = insertGoal({ id: crypto.randomUUID(), memberId, bankType, title, target, now: new Date().toISOString() });
+  await db(sql, params);
   await loadGoals();
   closeModal();
   render();
@@ -556,11 +554,9 @@ function openGoalModal(bank) {
 }
 
 window.submitTx = function(bankId, type, isDeposit) {
-  const rawVal = parseFloat(document.getElementById("tx-amount").value);
-  if (!rawVal || rawVal <= 0) { document.getElementById("tx-amount").focus(); return; }
-  const amount = type === "money"
-    ? Math.round(rawVal * 100) * (isDeposit ? 1 : -1)
-    : Math.round(rawVal) * (isDeposit ? 1 : -1);
+  const entered = enteredAmount(document.getElementById("tx-amount").value, type);
+  if (entered === null) { document.getElementById("tx-amount").focus(); return; }
+  const amount = signedAmount(entered, isDeposit);
   const note = document.getElementById("tx-note").value.trim();
   attempt(null, () => recordTransaction(bankId, amount, note));
 };
@@ -569,10 +565,9 @@ window.submitGoal = function(bankId) {
   const bank = banks.find(b => b.id === bankId);
   if (!bank) return;
   const title = document.getElementById("goal-title").value.trim();
-  const rawTarget = parseFloat(document.getElementById("goal-target").value);
+  const target = enteredAmount(document.getElementById("goal-target").value, bank.type);
   if (!title) { document.getElementById("goal-title").focus(); return; }
-  if (!rawTarget || rawTarget <= 0) { document.getElementById("goal-target").focus(); return; }
-  const target = bank.type === "money" ? Math.round(rawTarget * 100) : Math.round(rawTarget);
+  if (target === null) { document.getElementById("goal-target").focus(); return; }
   attempt(`goal:${bankId}`, () => createGoal(bank.member_id, bank.type, title, target));
 };
 
@@ -582,14 +577,13 @@ window.closeModal = closeModal;
 function renderBankCard(bank, canManage) {
   const isMoney = bank.type === "money";
   const txRows  = (transactions[bank.id] ?? []);
-  const bankGoals = goals.filter(g => g.member_id === bank.member_id && g.bank_type === bank.type);
+  const bankGoals = goalsForBank(goals, bank);
   const goalHtml = bankGoals.length === 0
     ? canManage
       ? `<div class="goal-list"><button class="btn btn-ghost btn-sm" data-bank-id="${esc(bank.id)}" onclick="openGoal(this.dataset.bankId)" data-testid="add-goal">+ Add goal</button></div>`
       : ""
     : `<div class="goal-list">${bankGoals.map(goal => {
         const progress = goalProgress(goal, bank);
-        const remaining = remainingForGoal(goal, bank);
         return `
           <div class="goal-card" data-testid="goal-card" data-goal-id="${esc(goal.id)}">
             <div class="goal-top">
@@ -598,7 +592,7 @@ function renderBankCard(bank, canManage) {
             </div>
             <div class="goal-bar"><div class="goal-fill" style="width:${progress}%"></div></div>
             <div class="goal-meta">
-              <span>${remaining === 0 ? "Ready!" : `${fmtAmount(remaining, bank.type).replace("+", "")} to go`}</span>
+              <span>${goalRemainingText(goal, bank)}</span>
               <span>Target ${bank.type === "money" ? fmtMoney(goal.target) : fmtTime(goal.target)}</span>
             </div>
             ${canManage ? `<div class="goal-actions"><button class="btn btn-ghost btn-sm" data-goal-id="${esc(goal.id)}" onclick="archiveGoal(this.dataset.goalId)" data-testid="goal-archive">Archive</button></div>` : ""}
@@ -608,8 +602,7 @@ function renderBankCard(bank, canManage) {
   const txHtml = txRows.length === 0
     ? `<div style="padding:10px 18px;font-size:.82rem;color:var(--muted);font-style:italic" data-testid="tx-empty">${transactions[bank.id] === null ? "Could not load recent transactions." : "No transactions yet."}</div>`
     : txRows.map(tx => {
-        const actor   = members.find(m => m.id === tx.actor_id);
-        const actorName = tx.source === "chores" ? "Chores" : tx.source === "automation" ? "Automation" : (actor?.name ?? "Admin");
+        const actorName = txActorName(tx, members);
         const safeSource = (tx.source ?? "manual").replace(/[^a-zA-Z0-9_-]/g, "");
         return `
           <div class="tx-row" data-testid="tx-row">
@@ -673,9 +666,7 @@ function renderMemberDetail(memberId) {
 const NO_CHILDREN_NOTE = "Piggy Bank keeps savings and screen time for child members, and there are none here yet. Add a child member to open a bank for them.";
 
 function renderAdminOverview() {
-  const kids = members.filter(m => !isAdult(m));
-  const adults = members.filter(m => isAdult(m) && banks.some(b => b.member_id === m.id));
-  const showMembers = [...kids, ...adults];
+  const showMembers = overviewMembers(members, banks);
 
   if (showMembers.length === 0) {
     return `<div class="empty" data-testid="${hasNoChildren(members) ? "no-children-note" : "members-empty"}">${hasNoChildren(members) ? NO_CHILDREN_NOTE : "No family members found. Add members in the hub to get started."}</div>`;
@@ -749,7 +740,7 @@ let rendered = false;
   // here — and drawn whenever it lands.
   if (window.__IS_ADMIN) {
     automationStatus().then((list) => {
-      allowanceOff = (list ?? []).filter((a) => a.automatic && a.state === "off").map((a) => a.title);
+      allowanceOff = switchedOffTitles(list);
       if (allowanceOff.length > 0 && rendered) render();
     }).catch(() => {});
   }

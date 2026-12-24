@@ -39,9 +39,11 @@ describe("fmtTime", () => {
     expect(fmtTime(125)).toBe("2h 5m");
   });
 
-  it("uses absolute value for negative inputs", () => {
-    expect(fmtTime(-30)).toBe("30m");
-    expect(fmtTime(-90)).toBe("1h 30m");
+  it("puts a minus on time owed", () => {
+    expect(fmtTime(-30)).toBe("-30m");
+    expect(fmtTime(-90)).toBe("-1h 30m");
+    expect(fmtTime(-120)).toBe("-2h");
+    expect(fmtTime(0)).toBe("0m");
   });
 });
 

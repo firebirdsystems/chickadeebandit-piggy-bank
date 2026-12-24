@@ -1,7 +1,7 @@
 import { beforeEach, describe, it, expect } from "vitest";
 import {
   ledgerBalance, setBalances, enteredAmount, signedAmount, insertBank, insertTransaction, insertGoal,
-  goalsForBank, goalRemainingText, overviewMembers, txActorName, switchedOffTitles,
+  goalsForBank, goalRemainingText, goalProgress, fmtBalance, overviewMembers, txActorName, switchedOffTitles,
 } from "../src/logic.js";
 
 describe("a bank's balance", () => {
@@ -55,7 +55,10 @@ describe("an amount typed into a form", () => {
     }
   });
 
-  it.todo("is refused when it rounds to nothing (0.004 dollars, 0.4 minutes)");
+  it("is refused when it rounds to nothing", () => {
+    expect([enteredAmount("0.004", "money"), enteredAmount("0.4", "screen_time")]).toEqual([null, null]);
+    expect([enteredAmount("0.005", "money"), enteredAmount("0.5", "screen_time")]).toEqual([1, 1]);
+  });
 
   it("goes in when added and comes out when subtracted", () => {
     expect(signedAmount(500, true)).toBe(500);
@@ -105,9 +108,15 @@ describe("goals", () => {
   });
 });
 
-describe("known gaps", () => {
-  it.todo("shows a screen time bank below zero with a minus, as a money bank is");
-  it.todo("does not show a goal at 100% while there is still something to go");
+describe("what a bank and its goal say", () => {
+  it("shows a bank below zero with a minus, whichever kind it is", () => {
+    expect(fmtBalance({ type: "screen_time", balance: -30 })).toBe("-30m");
+    expect(fmtBalance({ type: "money", balance: -30 })).toBe("-$0.30");
+  });
+  it("says 100% only once the goal is reached", () => {
+    const at = balance => goalProgress({ target: 1000 }, { balance });
+    expect([at(996), at(999), at(1000), at(1500), at(5)]).toEqual([99, 99, 100, 100, 0]);
+  });
 });
 
 describe("the family overview", () => {

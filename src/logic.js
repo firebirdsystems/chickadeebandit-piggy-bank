@@ -9,10 +9,11 @@ export function fmtMoney(cents) {
 }
 
 export function fmtTime(minutes) {
+  const sign = minutes < 0 ? "-" : "";
   const m = Math.abs(minutes);
-  if (m < 60) return `${m}m`;
+  if (m < 60) return `${sign}${m}m`;
   const h = Math.floor(m / 60), rem = m % 60;
-  return rem > 0 ? `${h}h ${rem}m` : `${h}h`;
+  return sign + (rem > 0 ? `${h}h ${rem}m` : `${h}h`);
 }
 
 export function fmtBalance(bank) {
@@ -32,7 +33,8 @@ export function goalProgress(goal, bank) {
   const target = Math.max(0, Number(goal?.target ?? 0));
   if (target === 0) return 0;
   const balance = Math.max(0, Number(bank?.balance ?? 0));
-  return Math.min(100, Math.round((balance / target) * 100));
+  // Rounded down: 100% means reached, which 99.6% is not.
+  return Math.min(100, Math.floor((balance / target) * 100));
 }
 
 export function remainingForGoal(goal, bank) {
@@ -122,12 +124,12 @@ export function setBalances(banks, tailRows, rollupRows, unsettled) {
 /**
  * What an amount box holds, in the bank's own unit: whole cents for dollars
  * typed into a money bank, whole minutes for screen time. Null when it holds
- * no amount above zero.
+ * no amount above zero, or one too small to come to a whole cent or minute.
  */
 export function enteredAmount(value, type) {
   const raw = parseFloat(value);
-  if (!raw || raw <= 0) return null;
-  return type === "money" ? Math.round(raw * 100) : Math.round(raw);
+  const amount = type === "money" ? Math.round(raw * 100) : Math.round(raw);
+  return amount > 0 ? amount : null;
 }
 
 /** The signed amount of a transaction: taking away is stored as a negative. */
